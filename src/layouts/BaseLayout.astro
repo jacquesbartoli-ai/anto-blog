@@ -1,4 +1,6 @@
 ---
+import { getCollection } from 'astro:content';
+
 interface Props {
   title: string;
   description?: string;
@@ -12,6 +14,10 @@ const POSTHOG_KEY = 'phc_u73LGsvGtvKXMmWVbDBHiMZbnbynNdL8dkErp57jkP29';
 const POSTHOG_HOST = 'https://eu.i.posthog.com';
 // Super-property `page` : chemin canonique de la page, sans slash final ('/' pour la home).
 const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
+// Même collection et mêmes chemins que getStaticPaths dans articles/[...slug].astro.
+const articlePaths = (await getCollection('articles'))
+  .map(article => '/articles/' + article.id.replace(/\.md$/, ''))
+  .sort();
 ---
 
 <!DOCTYPE html>
@@ -35,7 +41,7 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
   <link rel="icon" type="image/png" href="/images/anto-logo.png" />
 
   {/* Les pages du blog sont statiques. Aucune identité persistante entre deux pages. */}
-  <script define:vars={{ POSTHOG_KEY, POSTHOG_HOST, pagePath }}>
+  <script is:inline define:vars={{ POSTHOG_KEY, POSTHOG_HOST, pagePath, articlePaths }}>
     (function () {
       const ecran = pagePath.startsWith('/articles/') ? 'article' : {
         '/': 'recettes', '/metier': 'metier', '/newsletter': 'newsletter',
@@ -51,6 +57,30 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
       }
       if (!ecran || !publicLink(new URL(location.href))) return;
 
+      // Une transition est une paire de chemins publics, sans historique ni identifiant partagé.
+      function publicPage(source) {
+        const url = new URL(source);
+        if (url.origin !== location.origin || url.href !== source || !publicLink(url) || url.pathname.includes('//')) return;
+        const path = url.pathname === '/' ? '/' : url.pathname.replace(/\/$/, '');
+        if (path === pagePath) return;
+        if (['/', '/metier', '/newsletter'].includes(path) || articlePaths.includes(path)) return path;
+      }
+      function previousPage() {
+        try {
+          const visits = performance.getEntriesByType('navigation');
+          if (visits.length !== 1 || visits[0].type !== 'navigate' || visits[0].redirectCount > 0) return;
+          const activation = window['navigation']?.activation;
+          if (activation?.navigationType && !['push', 'replace'].includes(activation.navigationType)) return;
+          const from = activation?.from?.url;
+          if (!document.referrer) return from ? publicPage(from) : undefined;
+          const path = publicPage(document.referrer);
+          // Le référent peut masquer un fragment privé ou être réduit à la seule origine.
+          if (from && publicPage(from) !== path) return;
+          return path;
+        } catch { /* En cas de doute, seule la destination est mesurée. */ }
+      }
+      const previous = previousPage();
+
       const context = {
         application: 'blog', suivi_application_version: 1, surface: 'blog',
         app_native: false, plateforme: 'web',
@@ -64,7 +94,7 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
       // PostHog ajoute notamment l’URL complète, le référent et parfois des propriétés
       // de profil. Ne conserver que les champs techniques et les événements du blog.
       const permitted = new Set([
-        'token', 'distinct_id', '$device_id', '$session_id', '$window_id', '$insert_id',
+        'token', 'distinct_id', '$insert_id',
         '$process_person_profile', '$is_identified', '$lib', '$lib_version', '$host',
         '$browser', '$browser_version', '$os', '$os_version', '$device_type',
         '$screen_height', '$screen_width', '$viewport_height', '$viewport_width',
@@ -79,6 +109,10 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
         delete event.$set;
         delete event.$set_once;
         event.properties = { ...properties, ...context, $current_url: canonical, $pathname: pagePath };
+        if (event.event === '$pageview') {
+          event.properties.navigation_version = 1;
+          if (previous) event.properties.ecran_precedent = previous;
+        }
         return event;
       }
 
@@ -87,6 +121,7 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
       posthog.init(POSTHOG_KEY, {
         api_host: POSTHOG_HOST,
         persistence: 'memory',
+        disable_persistence: true,
         person_profiles: 'identified_only',
         autocapture: false,
         capture_pageview: true,
