@@ -1,5 +1,6 @@
 ---
 import { getCollection } from 'astro:content';
+import Cookies from '../components/Cookies.astro';
 
 interface Props {
   title: string;
@@ -40,7 +41,7 @@ const articlePaths = (await getCollection('articles'))
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/png" href="/images/anto-logo.png" />
 
-  {/* Les pages du blog sont statiques. Aucune identité persistante entre deux pages. */}
+  {/* Le SDK reste en mémoire. Seul un accord explicite permet de relier les pages. */}
   <script is:inline define:vars={{ POSTHOG_KEY, POSTHOG_HOST, pagePath, articlePaths }}>
     (function () {
       const ecran = pagePath.startsWith('/articles/') ? 'article' : {
@@ -55,7 +56,7 @@ const articlePaths = (await getCollection('articles'))
             /^(utm_(source|medium|campaign|content|term|id)|gclid|fbclid|msclkid)$/i.test(key)
           );
       }
-      if (!ecran || !publicLink(new URL(location.href))) return;
+      if (!ecran || !publicLink(new URL(location.href)) || window.top !== window) return;
 
       // Une transition est une paire de chemins publics, sans historique ni identifiant partagé.
       function publicPage(source) {
@@ -91,6 +92,118 @@ const articlePaths = (await getCollection('articles'))
       const canonical = new URL(pagePath, location.origin).href;
       const immediate = { send_instantly: true, transport: 'sendBeacon' };
 
+      const choiceKey = 'anto:blog:choix:v1';
+      const visitKey = 'anto:blog:parcours:v1';
+      const choiceLifetime = 180 * 24 * 60 * 60 * 1000;
+      const inactivity = 30 * 60 * 1000;
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      let blocked = false;
+      function forget() {
+        try { sessionStorage.removeItem(visitKey); } catch { /* Stockage indisponible. */ }
+      }
+      function readChoice() {
+        if (blocked) return null;
+        try {
+          const value = localStorage.getItem(choiceKey);
+          if (!value) return null;
+          let choice;
+          try { choice = JSON.parse(value); } catch { /* Choix illisible. */ }
+          const remaining = choice?.expires - Date.now();
+          if (typeof choice?.yes === 'boolean' && Number.isSafeInteger(choice.expires)
+              && remaining > 0 && remaining <= choiceLifetime) return choice;
+          localStorage.removeItem(choiceKey);
+        } catch { /* Sans choix vérifiable, les pages restent indépendantes. */ }
+        return null;
+      }
+      function visitId() {
+        const choice = readChoice();
+        if (!choice?.yes) {
+          forget();
+          return;
+        }
+        try {
+          const now = Date.now();
+          let visit;
+          try { visit = JSON.parse(sessionStorage.getItem(visitKey)); } catch { /* Valeur illisible. */ }
+          const age = now - visit?.last;
+          const valid = visit?.expires === choice.expires && Number.isSafeInteger(visit.last)
+            && age >= 0 && age < inactivity && typeof visit.id === 'string' && uuid.test(visit.id);
+          const id = valid ? visit.id : crypto.randomUUID();
+          if (!uuid.test(id)) return;
+          sessionStorage.setItem(visitKey, JSON.stringify({ id, last: now, expires: choice.expires }));
+          return id;
+        } catch { forget(); }
+      }
+      // Une fenêtre ouverte avec opener peut hériter d’une copie du stockage de l’onglet initial.
+      if (window.opener && window.history.length === 1) forget();
+      const agreedOnArrival = readChoice()?.yes === true;
+      if (!agreedOnArrival) forget();
+      let starting = false;
+      function choose(yes) {
+        const wasAgreed = readChoice()?.yes === true;
+        if (wasAgreed && yes) return;
+        forget();
+        try {
+          localStorage.setItem(choiceKey, JSON.stringify({ yes, expires: Date.now() + choiceLifetime }));
+          blocked = false;
+        } catch {
+          blocked = true;
+          try { localStorage.removeItem(choiceKey); } catch { /* Aucun autre stockage. */ }
+        }
+        if (yes && !blocked && visitId()) {
+          starting = true;
+          posthog.capture('parcours_debut', {}, immediate);
+        } else starting = false;
+      }
+      document.addEventListener('DOMContentLoaded', () => {
+        const panel = document.getElementById('blog-mesure');
+        const settings = document.getElementById('blog-cookies');
+        const refuse = document.getElementById('blog-refuser');
+        const accept = document.getElementById('blog-accepter');
+        const withdrawal = document.getElementById('blog-retrait');
+        if (!panel || !settings || !refuse || !accept || !withdrawal) return;
+        function show(open) {
+          const choice = readChoice();
+          if (!choice?.yes) {
+            forget();
+            starting = false;
+          }
+          settings.hidden = !publicLink(new URL(location.href));
+          panel.hidden = settings.hidden || !(open ?? (!choice && !blocked));
+          settings.setAttribute('aria-expanded', String(!panel.hidden));
+          withdrawal.hidden = !choice?.yes;
+        }
+        function close() {
+          show(false);
+          if (reopened) settings.focus({ preventScroll: true });
+          reopened = false;
+        }
+        let reopened = false;
+        settings.addEventListener('click', () => {
+          reopened = true;
+          show(true);
+          refuse.focus({ preventScroll: true });
+        });
+        panel.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+        for (const button of [refuse, accept]) {
+          button.addEventListener('click', () => {
+            if (panel.hidden || !publicLink(new URL(location.href))) return;
+            choose(button === accept);
+            close();
+          });
+        }
+        window.addEventListener('storage', event => {
+          if (event.key === choiceKey || event.key === null) show();
+        });
+        window.addEventListener('pageshow', event => { if (event.persisted) show(); });
+        window.addEventListener('hashchange', () => show());
+        show();
+      }, { once: true });
+
+      const destinations = new Map([
+        ['nav_decouvrir', '/'], ['footer_logo', '/'], ['footer_essayer', '/'],
+        ['article_auteur', '/a-propos.html'],
+      ]);
       // PostHog ajoute notamment l’URL complète, le référent et parfois des propriétés
       // de profil. Ne conserver que les champs techniques et les événements du blog.
       const permitted = new Set([
@@ -99,13 +212,34 @@ const articlePaths = (await getCollection('articles'))
         '$browser', '$browser_version', '$os', '$os_version', '$device_type',
         '$screen_height', '$screen_width', '$viewport_height', '$viewport_width',
         '$browser_language', '$browser_language_prefix', '$pageview_id', '$duration',
-        'motif', 'secondes_visibles', 'cta', 'href',
       ]);
       function beforeSend(event) {
-        if (!['$pageview', '$pageleave', 'ecran_quitte', 'blog_cta_clic'].includes(event.event)) return null;
+        if (!publicLink(new URL(location.href))) return null;
+        if (!['$pageview', '$pageleave', 'ecran_quitte', 'blog_cta_clic', 'parcours_debut'].includes(event.event)) return null;
         const properties = Object.fromEntries(
           Object.entries(event.properties).filter(([key]) => permitted.has(key))
         );
+        if (event.event === 'blog_cta_clic') {
+          const { cta, href } = event.properties;
+          const target = destinations.get(cta);
+          if (!target || !['https://heyanto.fr' + target, 'https://www.heyanto.fr' + target].includes(href)) return null;
+          Object.assign(properties, { cta, href });
+        }
+        if (event.event === 'ecran_quitte') {
+          const { motif, secondes_visibles } = event.properties;
+          if (!['navigation', 'arriere_plan', 'fermeture'].includes(motif)
+              || !Number.isSafeInteger(secondes_visibles) || secondes_visibles < 0) return null;
+          Object.assign(properties, { motif, secondes_visibles });
+        }
+        // Une vue chargée avant OK reste sans identifiant même si le SDK démarre tard.
+        const eligible = event.event === '$pageview' ? agreedOnArrival
+          : event.event === '$pageleave' || event.event === 'parcours_debut' || event.properties.accord_blog === true;
+        const id = eligible ? visitId() : undefined;
+        if (event.event === 'parcours_debut') {
+          if (!starting || !id) return null;
+          starting = false;
+        }
+        if (id) properties.parcours_id = id;
         delete event.$set;
         delete event.$set_once;
         event.properties = { ...properties, ...context, $current_url: canonical, $pathname: pagePath };
@@ -122,6 +256,7 @@ const articlePaths = (await getCollection('articles'))
         api_host: POSTHOG_HOST,
         persistence: 'memory',
         disable_persistence: true,
+        request_batching: false,
         person_profiles: 'identified_only',
         autocapture: false,
         capture_pageview: true,
@@ -150,7 +285,7 @@ const articlePaths = (await getCollection('articles'))
         const secondes_visibles = Math.max(0, Math.round((now - visibleSince) / 1000));
         visibleSince = null;
         if (navigationAt !== null && now - navigationAt < 5000) motif = 'navigation';
-        posthog.capture('ecran_quitte', { ecran, secondes_visibles, motif }, immediate);
+        posthog.capture('ecran_quitte', { ecran, secondes_visibles, motif, accord_blog: readChoice()?.yes }, immediate);
       }
       start();
       document.addEventListener('visibilitychange', () => {
@@ -162,10 +297,6 @@ const articlePaths = (await getCollection('articles'))
 
       // Seules ces destinations publiques et ces libellés fixes sont mesurés.
       // Ne jamais lire le texte du lien ou les valeurs du formulaire.
-      const destinations = new Map([
-        ['nav_decouvrir', '/'], ['footer_logo', '/'], ['footer_essayer', '/'],
-        ['article_auteur', '/a-propos.html'],
-      ]);
       document.addEventListener('click', ev => {
         const link = ev.target?.closest?.('a[href]');
         if (!link || ev.defaultPrevented || link.hasAttribute('download')) return;
@@ -180,7 +311,7 @@ const articlePaths = (await getCollection('articles'))
             !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
           navigationAt = performance.now();
         }
-        if (isCta) posthog.capture('blog_cta_clic', { cta, href: url.origin + url.pathname }, immediate);
+        if (isCta) posthog.capture('blog_cta_clic', { cta, href: url.origin + url.pathname, accord_blog: readChoice()?.yes }, immediate);
       });
     })();
   </script>
@@ -223,6 +354,7 @@ const articlePaths = (await getCollection('articles'))
           <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z"/></svg>
         </a>
       </div>
+      <Cookies />
     </div>
   </footer>
 </body>

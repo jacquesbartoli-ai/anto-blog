@@ -2,12 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { randomUUID } from 'node:crypto';
+
+const choice = 'anto:blog:choix:v1';
+const visit = 'anto:blog:parcours:v1';
+function storage() {
+  const entries = new Map();
+  return {
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: key => entries.delete(key),
+    get length() { return entries.size; },
+  };
+}
 
 // Test du script effectivement rendu par Astro. Le double du SDK n’a ni
 // réseau ni stockage et ajoute les métadonnées sensibles d’une visite.
 function blog(path = '/', {
   search = '', visible = true, pwa = false, referrer = '', activation,
   navigation = [{ type: 'navigate', redirectCount: 0 }],
+  localStorage = storage(), sessionStorage = storage(), crypto = { randomUUID },
+  clock = { time: 1_800_000_000_000 }, delayed = false, opener = false,
 } = {}) {
   const file = 'dist' + (path === '/' ? '' : path) + '/index.html';
   const html = readFileSync(file, 'utf8');
@@ -19,6 +34,15 @@ function blog(path = '/', {
   const handlers = {};
   const addEventListener = (name, fn) => (handlers[name] ??= []).push(fn);
   const emit = (name, data = {}) => handlers[name]?.forEach(fn => fn(data));
+  const elements = {};
+  for (const name of ['mesure', 'cookies', 'refuser', 'accepter', 'retrait']) {
+    assert.ok(html.includes('id="blog-' + name + '"'));
+    elements[name] = {
+      hidden: true, setAttribute() {}, focus() {},
+      addEventListener(type, fn) { addEventListener(name + '-' + type, fn); },
+      click() { emit(name + '-click'); },
+    };
+  }
   let now = 0;
   let context;
   let config;
@@ -27,7 +51,7 @@ function blog(path = '/', {
     init(_, options) {
       config = options;
       options.loaded(this);
-      if (options.capture_pageview) this.capture('$pageview');
+      if (options.capture_pageview && !delayed) this.capture('$pageview');
     },
     register(properties) { context = properties; },
     capture(event, properties, options) {
@@ -36,7 +60,7 @@ function blog(path = '/', {
         properties: {
           ...context, ...properties, distinct_id: 'anonymous', token: 'test',
           $session_id: 'private', $device_id: 'private', $window_id: 'private',
-          ecran_precedent: 'private', navigation_version: 99,
+          ecran_precedent: 'private', navigation_version: 99, parcours_id: 'private',
           $current_url: location.href, $referrer: 'https://other.invalid/?token=private',
           utm_source: 'private', $set_once: { $initial_referrer: 'private' }, email: 'private',
         },
@@ -44,16 +68,20 @@ function blog(path = '/', {
       if (result) events.push({ ...result, options });
     },
   };
-  const document = { referrer, addEventListener, visibilityState: visible ? 'visible' : 'hidden' };
-  const window = { posthog, document, location, addEventListener, matchMedia: () => ({ matches: pwa }),
+  const document = { referrer, addEventListener, visibilityState: visible ? 'visible' : 'hidden',
+    getElementById: id => elements[id.replace(/^blog-/, '')] };
+  const window = { posthog, document, location, opener, history: { length: 1 }, addEventListener, matchMedia: () => ({ matches: pwa }),
     navigation: activation ? { activation } : undefined };
+  window.top = window;
   runInNewContext(scripts[0][1], {
     window, posthog, document, location, URL, navigator: {},
+    localStorage, sessionStorage, crypto, Date: { now: () => clock.time },
     performance: { now: () => now, getEntriesByType: type => type === 'navigation' ? navigation : [] },
   });
+  emit('DOMContentLoaded');
   return {
-    config, context, events, emit, posthog,
-    tick(ms) { now += ms; },
+    config, context, events, emit, posthog, elements, localStorage, sessionStorage, clock,
+    tick(ms) { now += ms; clock.time += ms; },
     visible(state) {
       document.visibilityState = state ? 'visible' : 'hidden';
       emit('visibilitychange');
@@ -74,7 +102,12 @@ test('chaque page statique a une seule vue, un écran stable et son chemin canon
     ['/', 'recettes'], ['/metier', 'metier'], ['/newsletter', 'newsletter'],
     ...articles.map(slug => ['/articles/' + slug, 'article']),
   ]) {
-    const { context, events, config } = blog(path);
+    const { context, events, config, elements, localStorage, sessionStorage } = blog(path);
+    assert.equal(elements.mesure.hidden, false);
+    assert.equal(elements.cookies.hidden, false);
+    assert.equal(localStorage.length, 0);
+    assert.equal(sessionStorage.length, 0);
+    assert.equal('parcours_id' in events[0].properties, false);
     assert.deepEqual({ ...context }, {
       application: 'blog', suivi_application_version: 1, surface: 'blog', app_native: false,
       plateforme: 'web', mode_affichage: 'navigateur', ecran, page: path,
@@ -234,4 +267,134 @@ test('URL canoniques, CTA publics et aucune saisie, même dans les métadonnées
     assert.equal(properties.token, 'test');
   }
   assert.doesNotMatch(JSON.stringify(b.events), /private/);
+});
+
+test('OK marque le début sur la page en cours, sans doubler une vue ni recopier les données du SDK', () => {
+  const b = blog('/metier');
+  b.posthog.capture('parcours_debut', { parcours_id: randomUUID() });
+  assert.equal(b.events.length, 1);
+  b.elements.accepter.click();
+  const id = b.events[1].properties.parcours_id;
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(b.elements.mesure.hidden, true);
+  assert.deepEqual(b.events.map(e => e.event), ['$pageview', 'parcours_debut']);
+  assert.equal(b.events[1].properties.page, '/metier');
+  assert.equal(b.events[1].properties.ecran, 'metier');
+  assert.equal(b.events[0].properties.parcours_id, undefined);
+  assert.equal(b.context.parcours_id, undefined);
+  assert.deepEqual(JSON.parse(b.localStorage.getItem(choice)), {
+    yes: true, expires: b.clock.time + 180 * 86400000,
+  });
+  assert.equal(b.localStorage.length, 1);
+  assert.equal(b.sessionStorage.length, 1);
+  assert.equal(JSON.parse(b.sessionStorage.getItem(visit)).id, id);
+  b.elements.cookies.click();
+  b.elements.accepter.click();
+  b.posthog.capture('parcours_debut');
+  b.posthog.capture('blog_cta_clic', { cta: 'private', href: 'private' });
+  b.posthog.capture('ecran_quitte', { motif: 'private', secondes_visibles: 'private' });
+  b.posthog.capture('inconnu');
+  b.click('https://heyanto.fr/', 'nav_decouvrir', '_blank');
+  b.emit('pagehide');
+  assert.deepEqual(b.events.map(e => e.event), ['$pageview', 'parcours_debut', 'blog_cta_clic', 'ecran_quitte']);
+  for (const { properties } of b.events.slice(1)) assert.equal(properties.parcours_id, id);
+  assert.doesNotMatch(JSON.stringify(b.events), /private|accord_blog/);
+
+  const next = blog('/newsletter', b);
+  assert.equal(next.events[0].properties.parcours_id, id);
+  assert.equal(next.elements.mesure.hidden, true);
+  const tab = blog('/', { localStorage: b.localStorage });
+  assert.notEqual(tab.events[0].properties.parcours_id, id);
+  const copied = storage();
+  copied.setItem(visit, b.sessionStorage.getItem(visit));
+  const child = blog('/', { localStorage: b.localStorage, sessionStorage: copied, opener: true });
+  assert.notEqual(child.events[0].properties.parcours_id, id);
+});
+
+test('la vue initiale reste indépendante si le SDK prend du retard', () => {
+  const b = blog('/', { delayed: true });
+  b.elements.accepter.click();
+  b.posthog.capture('$pageview');
+  assert.deepEqual(b.events.map(e => e.event), ['parcours_debut', '$pageview']);
+  assert.equal(b.events[1].properties.parcours_id, undefined);
+});
+
+test('refus, retrait dans un autre onglet et retour du cache coupent la liaison sans supprimer les vues', () => {
+  const b = blog();
+  b.elements.refuser.click();
+  assert.equal(b.sessionStorage.length, 0);
+  assert.deepEqual(JSON.parse(b.localStorage.getItem(choice)), { yes: false, expires: b.clock.time + 180 * 86400000 });
+  const denied = blog('/newsletter', b);
+  assert.equal(denied.elements.mesure.hidden, true);
+  assert.equal(denied.events[0].properties.parcours_id, undefined);
+  denied.elements.cookies.click();
+  denied.elements.accepter.click();
+  const id = denied.events[1].properties.parcours_id;
+  const other = blog('/metier', { localStorage: b.localStorage });
+  other.elements.cookies.click();
+  assert.equal(other.elements.retrait.hidden, false);
+  other.elements.refuser.click();
+  assert.equal(other.sessionStorage.length, 0);
+  denied.emit('storage', { key: choice });
+  assert.equal(denied.sessionStorage.length, 0);
+  denied.emit('pageshow', { persisted: true });
+  denied.click('https://heyanto.fr/', 'footer_essayer');
+  assert.equal(denied.events.at(-1).properties.parcours_id, undefined);
+  denied.elements.cookies.click();
+  denied.elements.accepter.click();
+  assert.notEqual(denied.events.at(-1).properties.parcours_id, id);
+  denied.localStorage.removeItem(choice);
+  denied.emit('storage', { key: null });
+  assert.equal(denied.elements.mesure.hidden, false);
+  assert.equal(denied.sessionStorage.length, 0);
+});
+
+test('renouvelle après 30 minutes sans événement, expiration du choix après 180 jours', () => {
+  const b = blog();
+  b.elements.accepter.click();
+  const initial = b.events.at(-1).properties.parcours_id;
+  b.tick(30 * 60000 - 1);
+  b.click('https://heyanto.fr/', 'footer_logo');
+  assert.equal(b.events.at(-1).properties.parcours_id, initial);
+  b.tick(30 * 60000);
+  b.click('https://heyanto.fr/', 'footer_logo');
+  assert.notEqual(b.events.at(-1).properties.parcours_id, initial);
+  assert.ok(b.events.at(-1).properties.parcours_id);
+  b.tick(180 * 86400000);
+  const expired = blog('/metier', b);
+  assert.equal(expired.events[0].properties.parcours_id, undefined);
+  assert.equal(expired.elements.mesure.hidden, false);
+  assert.equal(b.localStorage.length + b.sessionStorage.length, 0);
+});
+
+test('stockage ou génération indisponibles, pas de liaison de secours', () => {
+  const fail = () => { throw new Error('blocked'); };
+  const broken = { getItem: fail, setItem: fail, removeItem: fail };
+  for (const options of [{ localStorage: broken }, { sessionStorage: broken }, { crypto: {} },
+    { crypto: { randomUUID: () => 'private' } }]) {
+    const b = blog('/', options);
+    b.elements.accepter.click();
+    b.emit('pagehide');
+    assert.deepEqual(b.events.map(e => e.event), ['$pageview', 'ecran_quitte']);
+    assert.doesNotMatch(JSON.stringify(b.events), /private|parcours_id/);
+  }
+  const b = blog();
+  b.elements.accepter.click();
+  b.localStorage.setItem = fail;
+  b.elements.cookies.click();
+  b.elements.refuser.click();
+  b.emit('pagehide');
+  assert.equal(b.events.at(-1).properties.parcours_id, undefined);
+  assert.equal(b.sessionStorage.length, 0);
+});
+
+test('les liens privés ne montrent ni demande ni réglage, même avec un accord antérieur', () => {
+  const b = blog();
+  b.elements.accepter.click();
+  const previous = b.sessionStorage.getItem(visit);
+  const blocked = blog('/newsletter', { ...b, search: '?email=private' });
+  assert.equal(blocked.elements.mesure.hidden, true);
+  assert.equal(blocked.elements.cookies.hidden, true);
+  assert.equal(blocked.events.length, 0);
+  assert.equal(b.sessionStorage.getItem(visit), previous);
 });
