@@ -34,70 +34,119 @@ const pagePath = Astro.url.pathname.replace(/\/+$/, '') || '/';
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/png" href="/images/anto-logo.png" />
 
-  {/*
-    PostHog — analytics COOKIELESS STRICT.
-    persistence:'memory' => aucun cookie, aucun localStorage, aucun sessionStorage écrit.
-    Pas de profil personne (identified_only), pas d'autocapture, pas de session replay.
-    => visiteurs anonymes grand public, aucun bandeau cookies requis.
-  */}
+  {/* Les pages du blog sont statiques. Aucune identité persistante entre deux pages. */}
   <script define:vars={{ POSTHOG_KEY, POSTHOG_HOST, pagePath }}>
-    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
-
-    posthog.init(POSTHOG_KEY, {
-      api_host: POSTHOG_HOST,
-      persistence: 'memory',
-      person_profiles: 'identified_only',
-      autocapture: false,
-      capture_pageview: true,
-      disable_session_recording: true,
-      // `loaded` s'exécute AVANT le $pageview automatique : les super-props y sont donc déjà posées.
-      loaded: function (ph) {
-        ph.register({ surface: 'blog', page: pagePath });
-      },
-    });
-
-    /*
-      CTA sortants vers heyanto.fr (app / landing) -> événement `blog_cta_clic`.
-      Écouteur global délégué en phase de capture : couvre les CTA des layouts ET tout
-      lien ajouté plus tard dans un article Markdown, sans toucher aux composants.
-    */
     (function () {
-      function ctaLabel(link, url) {
-        var explicit = link.getAttribute('data-cta');
-        if (explicit) return explicit;
-        var txt = (link.textContent || '').replace(/\s+/g, ' ').trim();
-        if (txt) return txt.slice(0, 80);
-        var aria = link.getAttribute('aria-label');
-        if (aria) return aria;
-        return 'lien:' + (url.pathname || '/');
+      const ecran = pagePath.startsWith('/articles/') ? 'article' : {
+        '/': 'recettes', '/metier': 'metier', '/newsletter': 'newsletter',
+      }[pagePath];
+
+      // Les liens personnalisés (jeton, email, fragment…) restent hors mesure.
+      // Les paramètres de campagne sont acceptés à l’arrivée mais jamais transmis.
+      function publicLink(url) {
+        return !url.hash && !url.username && !url.password &&
+          [...url.searchParams.keys()].every(key =>
+            /^(utm_(source|medium|campaign|content|term|id)|gclid|fbclid|msclkid)$/i.test(key)
+          );
+      }
+      if (!ecran || !publicLink(new URL(location.href))) return;
+
+      const context = {
+        application: 'blog', suivi_application_version: 1, surface: 'blog',
+        app_native: false, plateforme: 'web',
+        mode_affichage: window.matchMedia('(display-mode: standalone)').matches ||
+          navigator.standalone === true ? 'pwa' : 'navigateur',
+        ecran, page: pagePath,
+      };
+      const canonical = new URL(pagePath, location.origin).href;
+      const immediate = { send_instantly: true, transport: 'sendBeacon' };
+
+      // PostHog ajoute notamment l’URL complète, le référent et parfois des propriétés
+      // de profil. Ne conserver que les champs techniques et les événements du blog.
+      const permitted = new Set([
+        'token', 'distinct_id', '$device_id', '$session_id', '$window_id', '$insert_id',
+        '$process_person_profile', '$is_identified', '$lib', '$lib_version', '$host',
+        '$browser', '$browser_version', '$os', '$os_version', '$device_type',
+        '$screen_height', '$screen_width', '$viewport_height', '$viewport_width',
+        '$browser_language', '$browser_language_prefix', '$pageview_id', '$duration',
+        'motif', 'secondes_visibles', 'cta', 'href',
+      ]);
+      function beforeSend(event) {
+        if (!['$pageview', '$pageleave', 'ecran_quitte', 'blog_cta_clic'].includes(event.event)) return null;
+        const properties = Object.fromEntries(
+          Object.entries(event.properties).filter(([key]) => permitted.has(key))
+        );
+        delete event.$set;
+        delete event.$set_once;
+        event.properties = { ...properties, ...context, $current_url: canonical, $pathname: pagePath };
+        return event;
       }
 
-      document.addEventListener('click', function (ev) {
-        var target = ev.target;
-        if (!target || typeof target.closest !== 'function') return;
-        var link = target.closest('a[href]');
-        if (!link) return;
+      !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
 
-        var url;
-        try {
-          url = new URL(link.href, window.location.href);
-        } catch (err) {
-          return;
+      posthog.init(POSTHOG_KEY, {
+        api_host: POSTHOG_HOST,
+        persistence: 'memory',
+        person_profiles: 'identified_only',
+        autocapture: false,
+        capture_pageview: true,
+        disable_session_recording: true,
+        disable_surveys: true,
+        save_campaign_params: false,
+        save_referrer: false,
+        get_current_url: () => canonical,
+        before_send: beforeSend,
+        loaded: ph => ph.register(context),
+      });
+
+      // Chaque retour au premier plan, y compris depuis le cache de navigation,
+      // démarre un nouvel intervalle. Masquage et pagehide peuvent se succéder.
+      let visibleSince = null;
+      let navigationAt = null;
+      function start() {
+        if (visibleSince === null && document.visibilityState === 'visible') {
+          visibleSince = performance.now();
+          navigationAt = null;
         }
+      }
+      function finish(motif) {
+        if (visibleSince === null) return;
+        const now = performance.now();
+        const secondes_visibles = Math.max(0, Math.round((now - visibleSince) / 1000));
+        visibleSince = null;
+        if (navigationAt !== null && now - navigationAt < 5000) motif = 'navigation';
+        posthog.capture('ecran_quitte', { ecran, secondes_visibles, motif }, immediate);
+      }
+      start();
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') start();
+        else finish('arriere_plan');
+      });
+      window.addEventListener('pagehide', ev => finish(ev.persisted ? 'navigation' : 'fermeture'));
+      window.addEventListener('pageshow', start);
 
-        var host = url.hostname.toLowerCase().replace(/^www\./, '');
-        // Uniquement les sorties vers heyanto.fr (et ses sous-domaines), jamais le blog lui-même.
-        if (!/(^|\.)heyanto\.fr$/.test(host)) return;
-        if (host === 'blog.heyanto.fr') return;
-
-        if (!window.posthog || typeof window.posthog.capture !== 'function') return;
-        window.posthog.capture(
-          'blog_cta_clic',
-          { cta: ctaLabel(link, url), href: url.href },
-          // Envoi immédiat : le clic déclenche une navigation, pas de batch possible.
-          { send_instantly: true }
-        );
-      }, true);
+      // Seules ces destinations publiques et ces libellés fixes sont mesurés.
+      // Ne jamais lire le texte du lien ou les valeurs du formulaire.
+      const destinations = new Map([
+        ['nav_decouvrir', '/'], ['footer_logo', '/'], ['footer_essayer', '/'],
+        ['article_auteur', '/a-propos.html'],
+      ]);
+      document.addEventListener('click', ev => {
+        const link = ev.target?.closest?.('a[href]');
+        if (!link || ev.defaultPrevented || link.hasAttribute('download')) return;
+        let url;
+        try { url = new URL(link.href, location.href); } catch { return; }
+        if (!publicLink(url)) return;
+        const cta = link.getAttribute('data-cta');
+        const isCta = ['https://heyanto.fr', 'https://www.heyanto.fr'].includes(url.origin) &&
+          destinations.get(cta) === url.pathname;
+        if (!isCta && url.origin !== location.origin) return;
+        if ((!link.target || link.target === '_self') && ev.button === 0 &&
+            !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+          navigationAt = performance.now();
+        }
+        if (isCta) posthog.capture('blog_cta_clic', { cta, href: url.origin + url.pathname }, immediate);
+      });
     })();
   </script>
 
